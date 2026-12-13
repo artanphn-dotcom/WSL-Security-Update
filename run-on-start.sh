@@ -2,7 +2,8 @@
 # Runs at WSL start (cron @reboot): update first, then generate the security report.
 set -uo pipefail
 
-DIR="/home/artan/WSL-SEC-Report"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DIR="$SCRIPT_DIR"
 LOG="$DIR/run-on-start.log"
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
@@ -20,6 +21,16 @@ done
 
 if ! sudo -n true 2>/dev/null; then
   echo "ERROR: passwordless sudo is not configured (see README); aborting."
+  exit 1
+fi
+
+if [[ ! -f "$DIR/update.sh" ]]; then
+  echo "ERROR: update.sh not found at $DIR/update.sh; aborting."
+  exit 1
+fi
+
+if [[ ! -f "$DIR/wsl-security-report.sh" ]]; then
+  echo "ERROR: wsl-security-report.sh not found at $DIR/wsl-security-report.sh; aborting."
   exit 1
 fi
 

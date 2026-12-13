@@ -1,17 +1,34 @@
 #!/usr/bin/env python3
 """WSL security intelligence reporter with automatic Ubuntu security-only APT patching."""
-import argparse, datetime as dt, html, json, platform, re, shutil, subprocess, urllib.request, xml.etree.ElementTree as ET
+import argparse
+import datetime as dt
+import html
+import json
+import platform
+import re
+import shutil
+import subprocess
+import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
-UA = "WSL-Security-Manager/1.4"
-DEFAULT_REPORT_DIR = Path("/mnt/c/Users/ArtanV/Desktop")
+UA = "WSL-Security-Manager/1.5"
+APP_VERSION = "1.6.0"
+DEFAULT_REPORT_DIR = Path.home() / "wsl-security-reports"
+CACHE_DIR = Path.home() / ".cache" / "wsl-security-report"
 
-# Keywords used to keep CISA KEV relevant to Ubuntu / WSL / Linux / dev tools instead of dumping unrelated vendors
+# Word-boundary terms for CISA KEV filtering (avoids broad substrings like "gnu" or "linux")
 RELEVANT_KEV_TERMS = (
-    "ubuntu", "linux", "kernel", "debian", "openssl", "openssh", "curl", "wget",
-    "git", "python", "pip", "node", "npm", "terraform", "docker", "systemd",
-    "sudo", "glibc", "gnu", "tar", "zstd", "expat", "dbus", "rsyslog", "cups",
+    r"ubuntu", r"debian", r"kernel", r"openssl", r"openssh", r"curl", r"wget",
+    r"git", r"python", r"pip", r"node(?:\.?js)?", r"npm", r"terraform",
+    r"docker", r"systemd", r"sudo", r"glibc", r"tar", r"zstd", r"expat",
+    r"dbus", r"rsyslog", r"cups", r"wsl",
 )
+KEV_RE = re.compile(r"\b(?:" + "|".join(RELEVANT_KEV_TERMS) + r")\b", re.I)
+
+# Packages commonly installed via Ubuntu APT / system Python
+SYSTEM_PIP_HINT_RE = re.compile(r"(?:ubuntu|debian|python-apt|cloud-init)", re.I)
+
 
 def run(cmd, timeout=60):
     try:
@@ -20,10 +37,12 @@ def run(cmd, timeout=60):
     except (FileNotFoundError, subprocess.TimeoutExpired) as e:
         return 127, "", str(e)
 
-def fetch(url):
+
+def fetch(url, timeout=20):
     req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=20) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
+
 
 def apt_inventory():
     rc_upd, _, err_upd = run(["sudo", "-n", "apt-get", "update"], 90)
@@ -39,6 +58,7 @@ def apt_inventory():
         status = pro_status if rc_pro == 0 else "ubuntu-security-status / pro security-status not available."
     note = "" if rc_upd == 0 else f"apt-get update skipped/failed ({err_upd or 'sudo password required'}); using cached lists."
     return upgrades, status, note
+
 
 def security_candidates(upgrades=None):
     if upgrades is None:
@@ -72,37 +92,47 @@ def security_candidates(upgrades=None):
                         sec_pkgs.append(current_pkg)
     return sec_pkgs
 
+
 def apply_security_patches(pkgs):
     if not pkgs:
         return {"attempted": False, "patched": [], "message": "No Ubuntu security upgrades found; no changes made."}
-    cmd = ["sudo", "-n", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-y", "--only-upgrade", "install", *pkgs]
+    cmd = ["sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-y", "--only-upgrade", "install", *pkgs]
     rc, out, err = run(cmd, 300)
     if rc == 0:
         return {"attempted": True, "patched": pkgs, "message": f"Patched {len(pkgs)} security package(s): {', '.join(pkgs)}"}
     return {"attempted": True, "patched": [], "message": f"Patch command exited with {rc}: {err or out}"}
 
-def package_inventory():
+
+def package_inventory(skip_system_pip=False):
     packages = []
     if shutil.which("python3"):
         rc, out, _ = run(["python3", "-m", "pip", "list", "--format=json"], 45)
         if rc == 0:
             try:
-                packages += [{"ecosystem": "PyPI", "name": p["name"], "version": p["version"]} for p in json.loads(out)]
+                for p in json.loads(out):
+                    name = p.get("name", "")
+                    ver = p.get("version", "")
+                    if not (name and ver):
+                        continue
+                    if skip_system_pip and (SYSTEM_PIP_HINT_RE.search(name) or SYSTEM_PIP_HINT_RE.search(ver)):
+                        continue
+                    packages.append({"ecosystem": "PyPI", "name": name, "version": ver})
             except Exception:
                 pass
     if shutil.which("npm"):
         rc, out, _ = run(["npm", "list", "-g", "--depth=0", "--json"], 45)
         if rc in (0, 1):
             try:
-                packages += [{"ecosystem": "npm", "name": n, "version": v.get("version", "")}
-                             for n, v in json.loads(out).get("dependencies", {}).items()]
+                for n, v in json.loads(out).get("dependencies", {}).items():
+                    if n and v.get("version"):
+                        packages.append({"ecosystem": "npm", "name": n, "version": v["version"]})
             except Exception:
                 pass
     return packages
 
+
 def classify_osv_severity(vuln):
-    sev_list = vuln.get("severity") or []
-    for s in sev_list:
+    for s in vuln.get("severity") or []:
         score_str = str(s.get("score", ""))
         m = re.search(r"(\d+\.\d+)", score_str)
         if m:
@@ -115,11 +145,47 @@ def classify_osv_severity(vuln):
     db_sev = str((vuln.get("database_specific") or {}).get("severity", "")).upper()
     if db_sev in ("CRITICAL", "HIGH"):
         return "HIGH"
-    if db_sev == "MODERATE" or db_sev == "MEDIUM":
+    if db_sev in ("MODERATE", "MEDIUM"):
         return "MEDIUM"
     if db_sev == "LOW":
         return "LOW"
     return "MEDIUM"
+
+
+def extract_fixed_versions(vuln, pkg_name, ecosystem):
+    fixed = []
+    for aff in vuln.get("affected") or []:
+        pkg = aff.get("package") or {}
+        if pkg.get("name", "").lower() != pkg_name.lower() or pkg.get("ecosystem", "") != ecosystem:
+            continue
+        for rng in aff.get("ranges") or []:
+            for ev in rng.get("events") or []:
+                if "fixed" in ev and ev["fixed"] not in fixed:
+                    fixed.append(ev["fixed"])
+    return fixed
+
+
+def fetch_osv_detail(vuln_id, cache):
+    if vuln_id in cache:
+        return cache[vuln_id]
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    disk_file = CACHE_DIR / f"{re.sub(r'[^A-Za-z0-9._-]', '_', vuln_id)}.json"
+    if disk_file.exists():
+        try:
+            data = json.loads(disk_file.read_text(encoding="utf-8"))
+            cache[vuln_id] = data
+            return data
+        except Exception:
+            pass
+    try:
+        raw = fetch(f"https://api.osv.dev/v1/vulns/{urllib.parse.quote(vuln_id)}", timeout=15)
+        data = json.loads(raw)
+        cache[vuln_id] = data
+        disk_file.write_text(json.dumps(data), encoding="utf-8")
+        return data
+    except Exception:
+        return None
+
 
 def tool_versions():
     checks = [
@@ -135,12 +201,19 @@ def tool_versions():
             found.append({"name": label, "version": out or err or "version check failed"})
     return found
 
-def osv_query(packages):
+
+def osv_query(packages, enrich=True):
     findings, errors = [], []
+    detail_cache = {}
     supported = [p for p in packages if p["ecosystem"] in ("PyPI", "npm") and p["name"] and p["version"]]
     for i in range(0, len(supported), 100):
-        batch = supported[i:i+100]
-        payload = {"queries": [{"package": {"name": p["name"], "ecosystem": p["ecosystem"]}, "version": p["version"]} for p in batch]}
+        batch = supported[i:i + 100]
+        payload = {
+            "queries": [
+                {"package": {"name": p["name"], "ecosystem": p["ecosystem"]}, "version": p["version"]}
+                for p in batch
+            ]
+        }
         req = urllib.request.Request(
             "https://api.osv.dev/v1/querybatch",
             data=json.dumps(payload).encode(),
@@ -150,24 +223,33 @@ def osv_query(packages):
             with urllib.request.urlopen(req, timeout=30) as r:
                 data = json.loads(r.read())
             for pkg, result in zip(batch, data.get("results", [])):
-                for v in result.get("vulns", []):
+                for stub in result.get("vulns", []):
+                    vid = stub.get("id", "")
+                    full = fetch_osv_detail(vid, detail_cache) if (enrich and vid) else None
+                    v = full or stub
                     sev = classify_osv_severity(v)
-                    summary = v.get("summary") or v.get("details", "").splitlines()[0] if v.get("details") else ""
+                    first_line = v.get("details", "").splitlines()[0] if v.get("details") else ""
+                    summary = (v.get("summary") or first_line or "").strip()
+                    fixed_vers = extract_fixed_versions(v, pkg["name"], pkg["ecosystem"])
+                    if fixed_vers:
+                        fixed_note = f" [fix: {', '.join(fixed_vers[:3])}]"
+                        summary = (summary + fixed_note) if summary else f"Fixed in {', '.join(fixed_vers[:3])}"
                     findings.append({
                         "ecosystem": pkg["ecosystem"],
                         "package": pkg["name"],
                         "version": pkg["version"],
                         "severity": sev,
-                        "id": v.get("id", ""),
+                        "id": vid,
                         "aliases": ", ".join(v.get("aliases", [])),
-                        "summary": summary[:180],
-                        "url": "https://osv.dev/vulnerability/" + v.get("id", ""),
+                        "summary": summary[:200],
+                        "url": "https://osv.dev/vulnerability/" + vid,
                     })
         except Exception as e:
             errors.append("OSV query failed: " + str(e))
     order = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
     findings.sort(key=lambda x: (order.get(x["severity"], 9), x["package"].lower()))
     return findings, errors, len(supported)
+
 
 def feeds():
     usn, kev, errors = [], [], []
@@ -183,8 +265,8 @@ def feeds():
             vendor = v.get("vendorProject", "")
             product = v.get("product", "")
             desc = v.get("shortDescription", "")
-            haystack = f"{vendor} {product} {desc}".lower()
-            if any(term in haystack for term in RELEVANT_KEV_TERMS):
+            haystack = f"{vendor} {product} {desc}"
+            if KEV_RE.search(haystack):
                 cve = v.get("cveID", "")
                 kev.append({
                     "cve": cve,
@@ -199,8 +281,10 @@ def feeds():
         errors.append("CISA KEV feed unavailable: " + str(e))
     return usn, kev, errors
 
+
 def esc(x):
     return html.escape(str(x or ""))
+
 
 def badge(level):
     cls = {
@@ -211,6 +295,7 @@ def badge(level):
     }.get(level, "bg-info")
     return f"<span class='badge {cls}'>{esc(level)}</span>"
 
+
 def table(headers, rows, row_classes=None):
     if not rows:
         return "<p class='muted'>No relevant items found.</p>"
@@ -220,6 +305,7 @@ def table(headers, rows, row_classes=None):
         rcls = f" class='{esc(row_classes[idx])}'" if row_classes and idx < len(row_classes) and row_classes[idx] else ""
         body_parts.append(f"<tr{rcls}>" + "".join("<td>" + c + "</td>" for c in row) + "</tr>")
     return "<div class='scroll'><table><thead><tr>" + head + "</tr></thead><tbody>" + "".join(body_parts) + "</tbody></table></div>"
+
 
 def make_html(r):
     patch_info = r["patch"]
@@ -294,37 +380,48 @@ def make_html(r):
     tools_html = table(["Tool", "Detected version"], [[esc(x["name"]), esc(x["version"])] for x in r["tools"]])
     errors_html = "".join("<li>" + esc(e) + "</li>" for e in r["errors"]) or "<li>None reported.</li>"
 
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>WSL Security Report</title><style>
-*{{box-sizing:border-box}}body{{margin:0;background:#f4f6fa;color:#172033;font:15px/1.5 system-ui,Segoe UI,sans-serif}}
-main{{max-width:1180px;margin:30px auto;padding:0 18px}}
-header,.panel{{background:white;border:1px solid #e4e8ef;border-radius:14px;padding:22px;margin-bottom:16px}}
-h1{{margin:0 0 6px;font-size:26px}}h2{{font-size:19px;margin:0 0 14px}}.muted{{color:#667085}}
-.cards{{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin:16px 0}}
-.card{{border:1px solid #e4e8ef;border-radius:12px;padding:16px}}
-.card b{{display:block;font-size:24px;margin-bottom:4px}}
-.card span{{font-size:13px}}
-table{{width:100%;border-collapse:collapse;font-size:13px}}
-th,td{{padding:9px 10px;text-align:left;border-bottom:1px solid #e4e8ef;vertical-align:top}}
-th{{background:#f8f9fc}}.scroll{{overflow-x:auto}}a{{color:#1d4ed8}}
-.banner{{border-radius:8px;padding:12px 15px;margin-top:12px;border-left:5px solid}}
-
-/* Color coding by status / risk */
-.bg-high, tr.row-high td{{background:#fee2e2;color:#7f1d1d;border-color:#fca5a5}}
-.bg-med,  tr.row-med td {{background:#fef3c7;color:#78350f;border-color:#fcd34d}}
-.bg-low,  tr.row-low td {{background:#f0fdf4;color:#14532d;border-color:#bbf7d0}}
-.bg-ok,   tr.row-ok td  {{background:#dcfce7;color:#14532d;border-color:#86efac}}
-.bg-info{{background:#eff6ff;color:#1e3a8a;border-color:#bfdbfe}}
-
-.badge{{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:.02em;border:1px solid rgba(0,0,0,.12)}}
-.badge.bg-high{{background:#dc2626;color:#fff}}
-.badge.bg-med{{background:#d97706;color:#fff}}
-.badge.bg-low{{background:#16a34a;color:#fff}}
-.badge.bg-ok{{background:#15803d;color:#fff}}
-.badge.bg-info{{background:#2563eb;color:#fff}}
-</style></head><body><main><header><h1>WSL Security &amp; Patch Intelligence</h1>
-<div class="muted">Generated {esc(r['generated'])} · Mode: {esc(r['mode'])}</div>
-<p><b>System:</b> {esc(r['os'])} · <b>Kernel:</b> {esc(r['kernel'])} · <b>Hostname:</b> {esc(r['hostname'])}</p>
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0b1220">
+<title>WSL Security Update Dashboard</title><style>
+:root{{
+  --bg:#07111f;--bg-soft:#0f172a;--panel:rgba(15,23,42,.82);--panel-strong:#111827;--line:rgba(148,163,184,.18);--text:#e5eefc;--muted:#9bb0c9;--primary:#7dd3fc;--primary-2:#8b5cf6;--success:#34d399;--warning:#fbbf24;--danger:#f87171;--info:#60a5fa;--shadow:0 22px 60px rgba(2,6,23,.45)
+}}
+*{{box-sizing:border-box}}html{{scroll-behavior:smooth}}body{{margin:0;font:15px/1.55 Inter,Segoe UI,sans-serif;background:radial-gradient(circle at top left,#162236 0,#0a1220 30%,#07111f 100%);color:var(--text)}}
+main{{max-width:1220px;margin:32px auto;padding:0 18px 40px}}
+header,.panel{{background:linear-gradient(180deg,rgba(15,23,42,.95),rgba(15,23,42,.82));border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow)}}
+header{{padding:28px 28px 22px;margin-bottom:18px;overflow:hidden;position:relative}}
+header::before{{content:"";position:absolute;inset:0;background:linear-gradient(135deg,rgba(125,211,252,.14),transparent 42%,rgba(139,92,246,.14));pointer-events:none}}
+header>*{{position:relative;z-index:1}}
+.page-kicker{{display:inline-flex;align-items:center;gap:8px;padding:6px 10px;border-radius:999px;background:rgba(125,211,252,.12);border:1px solid rgba(125,211,252,.25);color:var(--primary);font-size:11px;font-weight:700;letter-spacing:.12em;text-transform:uppercase}}
+.page-title{{margin:16px 0 8px;font-size:clamp(2rem,3vw,2.8rem);line-height:1.1;letter-spacing:-.04em}}.subtitle{{color:var(--muted);font-size:15px;margin:0 0 18px}}
+.meta-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin-top:18px}}
+.meta-chip{{background:rgba(148,163,184,.06);border:1px solid var(--line);border-radius:12px;padding:10px 12px}}.meta-chip strong{{display:block;color:#f8fbff;font-size:12px;text-transform:uppercase;letter-spacing:.08em;margin-bottom:4px}}.meta-chip span{{color:var(--muted);font-size:14px}}
+.cards{{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px;margin:20px 0 10px}}
+.card{{border:1px solid var(--line);border-radius:14px;padding:18px;background:rgba(15,23,42,.72)}}.card b{{display:block;font-size:2rem;line-height:1.1;margin-bottom:6px;color:#f8fbff}}.card span{{color:var(--muted);font-size:13px}}
+.card.bg-high{{background:linear-gradient(180deg,rgba(127,29,29,.22),rgba(15,23,42,.8));border-color:rgba(248,113,113,.35)}}
+.card.bg-med{{background:linear-gradient(180deg,rgba(120,53,15,.2),rgba(15,23,42,.8));border-color:rgba(251,191,36,.35)}}
+.card.bg-low{{background:linear-gradient(180deg,rgba(20,83,45,.22),rgba(15,23,42,.8));border-color:rgba(52,211,153,.35)}}
+.card.bg-ok{{background:linear-gradient(180deg,rgba(6,78,59,.22),rgba(15,23,42,.8));border-color:rgba(52,211,153,.3)}}
+.card.bg-info{{background:linear-gradient(180deg,rgba(30,64,175,.22),rgba(15,23,42,.8));border-color:rgba(96,165,250,.35)}}
+.banner{{border-radius:12px;padding:14px 16px;margin-top:18px;border-left:5px solid #fff;display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:14px}}
+.banner.bg-high{{background:rgba(127,29,29,.18);border-left-color:var(--danger);color:#fee2e2}}.banner.bg-med{{background:rgba(120,53,15,.18);border-left-color:var(--warning);color:#fef3c7}}.banner.bg-ok{{background:rgba(6,78,59,.18);border-left-color:var(--success);color:#d1fae5}}
+.banner b{{color:#fff}}
+.panel{{padding:22px 24px;margin-bottom:18px}}h2{{margin:0 0 14px;font-size:1.1rem;letter-spacing:-.02em;color:#f8fbff}}.muted{{color:var(--muted)}}
+.scroll{{overflow-x:auto;border:1px solid var(--line);border-radius:12px;background:rgba(15,23,42,.52)}}
+table{{width:100%;border-collapse:collapse;font-size:13px;min-width:700px}}th,td{{padding:11px 12px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}}th{{background:rgba(148,163,184,.06);color:#f8fbff;font-weight:700;font-size:12px;letter-spacing:.08em;text-transform:uppercase}}td{{color:var(--text)}}
+tr.row-high td{{background:rgba(127,29,29,.12)}}tr.row-med td{{background:rgba(120,53,15,.12)}}tr.row-low td{{background:rgba(20,83,45,.12)}}tr.row-ok td{{background:rgba(6,78,59,.12)}}
+pre{{margin:0;background:rgba(2,6,23,.72);border:1px solid var(--line);border-radius:12px;padding:16px;overflow:auto;color:#dbeafe;font-size:12px;white-space:pre-wrap;word-break:break-word}}ul{{margin:0;padding-left:18px;color:var(--text)}}li+li{{margin-top:8px}}a{{color:var(--primary)}}a:hover{{color:#dbeafe}}
+.badge{{display:inline-block;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:.06em;border:1px solid rgba(255,255,255,.12)}}
+.badge.bg-high{{background:#dc2626;color:#fff}}.badge.bg-med{{background:#d97706;color:#fff}}.badge.bg-low{{background:#16a34a;color:#fff}}.badge.bg-ok{{background:#15803d;color:#fff}}.badge.bg-info{{background:#2563eb;color:#fff}}
+@media (max-width: 720px){{header,.panel{{padding:18px 16px}}.page-title{{font-size:1.8rem}}.banner{{flex-direction:column;align-items:flex-start}}}}
+</style></head><body><main><header>
+<div class="page-kicker">WSL Security Update</div>
+<h1 class="page-title">WSL Security &amp; Patch Intelligence</h1>
+<p class="subtitle">Generated {esc(r['generated'])} · Mode: {esc(r['mode'])}</p>
+<div class="meta-grid">
+  <div class="meta-chip"><strong>System</strong><span>{esc(r['os'])}</span></div>
+  <div class="meta-chip"><strong>Kernel</strong><span>{esc(r['kernel'])}</span></div>
+  <div class="meta-chip"><strong>Hostname</strong><span>{esc(r['hostname'])}</span></div>
+</div>
 {cards}
 <div class="banner {action_banner[0]}"><b>{esc(action_banner[1])}:</b> {esc(action_banner[2])} <span class="muted">({esc(patch_info['message'])})</span></div>
 </header>
@@ -337,10 +434,13 @@ th{{background:#f8f9fc}}.scroll{{overflow-x:auto}}a{{color:#1d4ed8}}
 <section class="panel"><h2>Collection Errors / Limitations</h2><ul>{errors_html}</ul></section>
 </main></body></html>"""
 
+
 def main():
     parser = argparse.ArgumentParser(description="WSL vulnerability report and automatic security patcher")
     parser.add_argument("--out", default="", help="Custom output HTML file path")
     parser.add_argument("--no-patch", action="store_true", help="Skip automatic security patching (report only)")
+    parser.add_argument("--skip-system-pip", action="store_true", help="Exclude system/APT-owned Python packages from OSV query")
+    parser.add_argument("--no-osv-enrich", action="store_true", help="Skip fetching full OSV vulnerability details")
     args = parser.parse_args()
 
     generated = dt.datetime.now().astimezone().isoformat(timespec="seconds")
@@ -350,7 +450,10 @@ def main():
 
     apt, security_status, apt_note = apt_inventory()
     sec_pkgs = security_candidates(apt)
-    findings, osv_errors, queried = osv_query(package_inventory())
+    findings, osv_errors, queried = osv_query(
+        package_inventory(skip_system_pip=args.skip_system_pip),
+        enrich=not args.no_osv_enrich,
+    )
     usn, kev, feed_errors = feeds()
 
     errors = osv_errors + feed_errors
@@ -376,6 +479,7 @@ def main():
     output.write_text(make_html(report), encoding="utf-8")
     print(patch_res["message"])
     print("HTML report:", output)
+
 
 if __name__ == "__main__":
     main()
