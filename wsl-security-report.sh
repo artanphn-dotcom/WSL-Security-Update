@@ -14,7 +14,8 @@ from pathlib import Path
 
 UA = "WSL-Security-Manager/1.5"
 APP_VERSION = "1.6.0"
-DEFAULT_REPORT_DIR = Path.home() / "wsl-security-reports"
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_REPORT_DIR = SCRIPT_DIR
 CACHE_DIR = Path.home() / ".cache" / "wsl-security-report"
 
 # Word-boundary terms for CISA KEV filtering (avoids broad substrings like "gnu" or "linux")

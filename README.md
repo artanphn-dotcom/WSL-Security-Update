@@ -150,6 +150,8 @@ This produces the dashboard without automatically applying Ubuntu security updat
 ./wsl-security-report.sh --out ~/reports/wsl-security.html
 ```
 
+By default, generated HTML reports are written to the same folder as the project scripts, so they stay next to the other project files.
+
 ## Script usage reference
 
 ### `update.sh`

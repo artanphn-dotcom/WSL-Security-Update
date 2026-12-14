@@ -78,6 +78,8 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
+preflight_checks
+
 log() {
   printf "\n[%s] %s\n" "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
 }
